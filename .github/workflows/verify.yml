@@ -1,0 +1,97 @@
+name: shadow-garden-verify
+
+on:
+  push:
+    branches:
+      - shadow-garden-verify
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Source integrity
+        run: |
+          set -euo pipefail
+          mkdir -p _sg_artifacts
+          {
+            echo "HEAD=$(git rev-parse HEAD)"
+            echo "UPSTREAM_PIN=5368b3dddc371283a10e7f898dee24e851220118"
+            echo "--- diff vs upstream pin (all) ---"
+            git diff --stat 5368b3dddc371283a10e7f898dee24e851220118
+            echo "--- diff vs upstream pin (socket-lb source only) ---"
+            git diff --stat 5368b3dddc371283a10e7f898dee24e851220118 -- socket-lb
+            echo "--- status ---"
+            git status --short
+          } | tee _sg_artifacts/source-integrity.txt
+
+      - name: Install system deps
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo python3 build/fbcode_builder/getdeps.py --allow-system-packages install-system-deps --recursive socket-lb
+          sudo python3 build/fbcode_builder/getdeps.py --allow-system-packages install-system-deps --recursive patchelf
+
+      - name: Build socket-lb
+        timeout-minutes: 90
+        run: |
+          set -euo pipefail
+          /usr/bin/time -v python3 build/fbcode_builder/getdeps.py --allow-system-packages build --build-type RelWithDebInfo --src-dir=. socket-lb --project-install-prefix socket-lb:/usr/local 2>&1 | tee _sg_artifacts/build.log
+
+      - name: Locate takeover_server
+        run: |
+          set -euo pipefail
+          mapfile -t CANDIDATES < <(find "$PWD" -type f -name takeover_server -perm -111 2>/dev/null)
+          printf 'candidate: %s\n' "${CANDIDATES[@]}" | tee _sg_artifacts/binary-path.txt
+          BIN=$(printf '%s\n' "${CANDIDATES[@]}" | grep '/_installed/' | head -1 || true)
+          if [[ -z "$BIN" ]]; then
+            BIN=$(printf '%s\n' "${CANDIDATES[@]}" | head -1 || true)
+          fi
+          if [[ -z "$BIN" ]]; then
+            echo "takeover_server not found"
+            find "$PWD/_build" -maxdepth 6 -type f 2>/dev/null | head -100 || true
+            exit 1
+          fi
+          LIBDIRS=$(find "$PWD/_installed" "$PWD/_build" -type f -name '*.so*' -printf '%h\n' 2>/dev/null | sort -u | paste -sd: -)
+          echo "LD_LIBRARY_PATH=$LIBDIRS" >> "$GITHUB_ENV"
+          export LD_LIBRARY_PATH="$LIBDIRS"
+          echo "BIN=$BIN" | tee -a _sg_artifacts/binary-path.txt
+          ls -l "$BIN" | tee -a _sg_artifacts/binary-path.txt
+          ldd "$BIN" | tee -a _sg_artifacts/binary-path.txt || true
+          "$BIN" --help >/dev/null 2>&1 || { echo "binary --help failed"; exit 1; }
+          echo "BIN=$BIN" >> "$GITHUB_ENV"
+
+      - name: Run upstream takeover test
+        run: |
+          set -euo pipefail
+          timeout 60 bash socket-lb/example/RunTakeoverServerTest.sh "$BIN" 2>&1 | tee _sg_artifacts/upstream-takeover-test.log
+
+      - name: Run controlled cross-user takeover verification
+        run: |
+          set -euo pipefail
+          sudo rm -rf /tmp/sg-socket-lb-verify
+          mkdir -p /tmp/sg-socket-lb-verify
+          chmod 777 /tmp/sg-socket-lb-verify
+          bash shadow-garden/run_controlled_test.sh "$BIN" /tmp/sg-socket-lb-verify "$PWD/_sg_artifacts" 2>&1 | tee _sg_artifacts/controlled-test.log
+
+      - name: Upload evidence artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: socket-lb-cross-user-verification
+          path: _sg_artifacts
+          if-no-files-found: warn
+
+      - name: Show logs on failure
+        if: failure()
+        run: |
+          echo '--- build tail ---'
+          tail -100 _sg_artifacts/build.log 2>/dev/null || true
+          echo '--- controlled test ---'
+          cat _sg_artifacts/controlled-test.log 2>/dev/null || true
