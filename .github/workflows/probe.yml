@@ -1,0 +1,74 @@
+name: environment-probe
+
+on:
+  push:
+    branches:
+      - shadow-garden-verify
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Probe Linux environment
+        run: |
+          set -euxo pipefail
+          uname -a
+          cat /etc/os-release
+          id
+          nproc
+          free -h
+          python3 --version
+          (gcc --version | head -1) || true
+          (g++ --version | head -1) || true
+          (clang --version | head -1) || true
+          (cmake --version | head -1) || true
+          (bpftool --version | head -1) || true
+          echo '--- apt candidates ---'
+          apt-cache policy libfolly-dev libgoogle-glog-dev libgflags-dev libevent-dev libboost-all-dev libdouble-conversion-dev libfmt-dev | sed -n '1,120p'
+          echo '--- kernel settings ---'
+          cat /proc/sys/kernel/unprivileged_userns_clone 2>/dev/null || true
+          cat /proc/sys/kernel/yama/ptrace_scope 2>/dev/null || true
+          echo '--- python AF_UNIX abstract + SCM_RIGHTS sanity ---'
+          python3 - <<'PY'
+          import socket, os, struct, threading, time
+          name = b'\0shadow_garden_probe_' + str(os.getpid()).encode()
+          srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+          srv.bind(name)
+          srv.listen(1)
+          # create a temporary listening TCP socket to pass
+          tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+          tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+          tcp.bind(('127.0.0.1', 0))
+          tcp.listen(1)
+          port = tcp.getsockname()[1]
+          result = {}
+          def client():
+              c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+              c.connect(name)
+              msg, fds, flags, addr = socket.recv_fds(c, 64, 4)
+              result['msg'] = msg
+              result['fds'] = fds
+              if fds:
+                  result['fd_getsockname'] = socket.fromfd(fds[0], socket.AF_INET, socket.SOCK_STREAM).getsockname()
+              c.close()
+          th = threading.Thread(target=client); th.start()
+          conn, _ = srv.accept()
+          conn.send_fds(b'hi', [tcp.fileno()])
+          conn.close()
+          th.join()
+          srv.close(); tcp.close()
+          print('probe result:', result)
+          assert result['msg'] == b'hi'
+          assert len(result['fds']) == 1
+          assert result['fd_getsockname'][1] == port
+          for fd in result['fds']: os.close(fd)
+          print('ABSTRACT_SOCKET_AND_SCM_RIGHTS_OK')
+          PY
+          echo '--- users ---'
+          getent passwd | tail -10
